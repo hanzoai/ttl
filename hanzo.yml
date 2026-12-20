@@ -1,0 +1,8 @@
+name: ttl
+jobs:
+  test:
+    runs-on: linux-amd64
+    steps:
+      - uses: actions/checkout@v4
+      - run: go vet ./...
+      - run: go test -race -cover ./...
