@@ -27,6 +27,9 @@ type flight[V any] struct {
 	done chan struct{}
 	val  V
 	err  error
+	// abandoned means the fetch ended for a reason private to the caller that
+	// ran it, so its outcome is not an answer for anyone else.
+	abandoned bool
 }
 
 // Cache is a concurrency-safe, bounded LRU cache with per-entry TTL expiration
@@ -108,7 +111,8 @@ func (c *Cache[K, V]) Set(k K, v V) {
 
 // SetWithTTL stores v under k with an explicit ttl (<= 0 means no expiry).
 // If the cache is at capacity, expired entries at the LRU tail are reclaimed
-// first, followed by the least-recently-used entry.
+// first, followed by the least-recently-used entry. A GetOrDo fetch already in
+// flight for k does not overwrite v.
 func (c *Cache[K, V]) SetWithTTL(k K, v V, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -117,6 +121,7 @@ func (c *Cache[K, V]) SetWithTTL(k K, v V, ttl time.Duration) {
 	if ttl > 0 {
 		exp = c.now().Add(ttl)
 	}
+	delete(c.flights, k)
 	if elem, ok := c.items[k]; ok {
 		e := elem.Value.(*entry[K, V])
 		e.val = v
@@ -130,21 +135,25 @@ func (c *Cache[K, V]) SetWithTTL(k K, v V, ttl time.Duration) {
 	c.items[k] = c.order.PushFront(e)
 }
 
-// Delete removes k from the cache if present.
+// Delete removes k from the cache if present. A GetOrDo fetch already in flight
+// for k still answers the callers waiting on it, but is not cached.
 func (c *Cache[K, V]) Delete(k K) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	delete(c.flights, k)
 	if elem, ok := c.items[k]; ok {
 		c.removeElementLocked(elem)
 	}
 }
 
-// Clear removes all entries from the cache.
+// Clear removes all entries from the cache. As with Delete, fetches already in
+// flight are not cached.
 func (c *Cache[K, V]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	clear(c.flights)
 	clear(c.items)
 	c.order.Init()
 }
@@ -178,6 +187,7 @@ func (c *Cache[K, V]) PurgeExpired() int {
 // GetOrDo returns the cached value for k if present and unexpired; otherwise it
 // coalesces concurrent callers for the same k so fn runs once, caches the
 // successful result under defaultTTL, and shares the result with all waiters.
+// If the caller running fn is canceled or panics, a waiter runs its own fn.
 func (c *Cache[K, V]) GetOrDo(ctx context.Context, k K, fn func(context.Context) (V, error)) (V, error) {
 	return c.GetOrDoWithTTL(ctx, k, c.defaultTTL, fn)
 }
@@ -199,6 +209,9 @@ func (c *Cache[K, V]) GetOrDoWithTTL(ctx context.Context, k K, ttl time.Duration
 		c.mu.Unlock()
 		select {
 		case <-f.done:
+			if f.abandoned {
+				return c.GetOrDoWithTTL(ctx, k, ttl, fn)
+			}
 			return f.val, f.err
 		case <-ctx.Done():
 			var zero V
@@ -220,8 +233,12 @@ func (c *Cache[K, V]) GetOrDoWithTTL(ctx context.Context, k K, ttl time.Duration
 	defer func() {
 		f.val = val
 		f.err = err
+		// fn may wrap or replace the context error, so ask the context.
+		f.abandoned = !completed || (err != nil && ctx.Err() != nil)
 		c.mu.Lock()
-		if completed && err == nil {
+		// Delete, Clear and Set drop the flight: its value is out of date.
+		current := c.flights[k] == f
+		if current && completed && err == nil {
 			var exp time.Time
 			if ttl > 0 {
 				exp = c.now().Add(ttl)
@@ -236,7 +253,9 @@ func (c *Cache[K, V]) GetOrDoWithTTL(ctx context.Context, k K, ttl time.Duration
 				c.items[k] = c.order.PushFront(&entry[K, V]{key: k, val: val, expiresAt: exp})
 			}
 		}
-		delete(c.flights, k)
+		if current {
+			delete(c.flights, k)
+		}
 		c.mu.Unlock()
 		close(f.done)
 	}()

@@ -260,3 +260,147 @@ func TestCacheConcurrentRace(t *testing.T) {
 		t.Fatalf("Len = %d exceeded bound 64", c.Len())
 	}
 }
+
+// joinCtx reports when GetOrDo starts waiting on it, so a test knows the
+// caller has joined a fetch already in flight.
+type joinCtx struct {
+	context.Context
+	once   sync.Once
+	joined chan struct{}
+}
+
+func newJoinCtx() *joinCtx {
+	return &joinCtx{Context: context.Background(), joined: make(chan struct{})}
+}
+
+func (c *joinCtx) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.joined) })
+	return c.Context.Done()
+}
+
+// joinFlight makes one caller wait on the flight that lead starts, lets end
+// finish that flight, and returns what the waiting caller got.
+func joinFlight(t *testing.T, lead func(c *Cache[string, string], started chan<- struct{}), end func()) (string, error) {
+	t.Helper()
+	c := New[string, string](10, time.Minute)
+	started := make(chan struct{})
+	go lead(c, started)
+	<-started
+
+	type result struct {
+		val string
+		err error
+	}
+	got := make(chan result, 1)
+	ctx := newJoinCtx()
+	go func() {
+		v, err := c.GetOrDo(ctx, "k", func(context.Context) (string, error) { return "mine", nil })
+		got <- result{v, err}
+	}()
+	<-ctx.joined
+	end()
+	select {
+	case r := <-got:
+		return r.val, r.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting caller never returned")
+		return "", nil
+	}
+}
+
+func TestGetOrDoWaiterSurvivesAnotherCallersCancel(t *testing.T) {
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	val, err := joinFlight(t, func(c *Cache[string, string], started chan<- struct{}) {
+		_, _ = c.GetOrDo(leaderCtx, "k", func(ctx context.Context) (string, error) {
+			close(started)
+			<-ctx.Done()
+			// Callers often replace the context error, so it cannot be matched.
+			return "", errors.New("upstream unavailable")
+		})
+	}, cancel)
+	if val != "mine" || err != nil {
+		t.Fatalf("waiter got %q, %v; want its own fetch", val, err)
+	}
+}
+
+func TestGetOrDoWaiterSurvivesAnotherCallersPanic(t *testing.T) {
+	release := make(chan struct{})
+	val, err := joinFlight(t, func(c *Cache[string, string], started chan<- struct{}) {
+		defer func() { _ = recover() }()
+		_, _ = c.GetOrDo(context.Background(), "k", func(context.Context) (string, error) {
+			close(started)
+			<-release
+			panic("boom")
+		})
+	}, func() { close(release) })
+	if val != "mine" || err != nil {
+		t.Fatalf("waiter got %q, %v; want its own fetch", val, err)
+	}
+}
+
+func TestGetOrDoSharesAnOrdinaryError(t *testing.T) {
+	release := make(chan struct{})
+	want := errors.New("not found")
+	_, err := joinFlight(t, func(c *Cache[string, string], started chan<- struct{}) {
+		_, _ = c.GetOrDo(context.Background(), "k", func(context.Context) (string, error) {
+			close(started)
+			<-release
+			return "", want
+		})
+	}, func() { close(release) })
+	if !errors.Is(err, want) {
+		t.Fatalf("waiter err = %v, want the shared error", err)
+	}
+}
+
+func TestGetOrDoDoesNotUndoAnInvalidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*Cache[string, string])
+		want       string
+	}{
+		{"Delete", func(c *Cache[string, string]) { c.Delete("k") }, "fresh"},
+		{"Clear", func(c *Cache[string, string]) { c.Clear() }, "fresh"},
+		{"Set", func(c *Cache[string, string]) { c.Set("k", "set") }, "set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New[string, string](10, time.Minute)
+			fetch := func(val string) string {
+				v, err := c.GetOrDo(context.Background(), "k", func(context.Context) (string, error) { return val, nil })
+				if err != nil {
+					t.Error(err)
+				}
+				return v
+			}
+			// Invalidate while the first fetch holds the old value, and let
+			// a second fetch finish before the first one returns.
+			_, err := c.GetOrDo(context.Background(), "k", func(context.Context) (string, error) {
+				tc.invalidate(c)
+				if v := within(t, func() string { return fetch("fresh") }); v != tc.want {
+					t.Errorf("a caller after %s got %q, want %q", tc.name, v, tc.want)
+				}
+				return "stale", nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := c.Get("k"); v != tc.want {
+				t.Fatalf("cache holds %q after %s, want %q", v, tc.name, tc.want)
+			}
+		})
+	}
+}
+
+// within fails the test instead of hanging when fn blocks.
+func within(t *testing.T, fn func() string) string {
+	t.Helper()
+	got := make(chan string, 1)
+	go func() { got <- fn() }()
+	select {
+	case v := <-got:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Error("blocked on the invalidated fetch")
+		return ""
+	}
+}
